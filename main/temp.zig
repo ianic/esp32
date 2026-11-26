@@ -192,10 +192,10 @@ fn sendState(socket: lwip.Socket, readings: *Readings, buf: []u8) !void {
         .message_type = message_type,
         .session_id = session_id,
         .flags = .{ .state = true },
+        .messages_count = @intCast(readings.count()),
     };
     try header.encode(&w);
 
-    try w.writeInt(u16, @intCast(readings.count()), .little);
     var iter = readings.iterator();
     while (iter.next()) |r| {
         if (w.unusedCapacityLen() < message_type.size()) {
@@ -213,31 +213,28 @@ fn sendState(socket: lwip.Socket, readings: *Readings, buf: []u8) !void {
 }
 
 fn sendUpdate(readings: *Readings, buf: []u8) !void {
-    var w = std.Io.Writer.fixed(buf);
+    // number of readings which fit into buf
+    const count: u16 = @min(
+        (buf.len - msg.Header.size) / message_type.size(),
+        readings.count(),
+        std.math.maxInt(u16),
+    );
     const header: msg.Header = .{
         .device_id = device_id,
         .message_type = message_type,
         .session_id = session_id,
+        .messages_count = count,
     };
+    var w = std.Io.Writer.fixed(buf);
     try header.encode(&w);
-
-    // number of readings which fit into buf
-    const count: u16 = @min(
-        (w.unusedCapacityLen() - 2) / message_type.size(),
-        readings.count(),
-        std.math.maxInt(u16),
-    );
-    try w.writeInt(u16, count, .little);
 
     var iter = readings.iterator();
     var skip: usize = readings.count() - count;
-    var added: usize = 0;
     while (iter.next()) |r| {
         if (skip > 0) {
             skip -= 1;
             continue;
         }
-        added += 1;
         try r.encode(&w);
     }
 

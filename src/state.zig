@@ -100,11 +100,21 @@ pub const Datetime = struct {
         const month_day = year_day.calculateMonthDay();
         return .{
             .year = year_day.year,
-            .month = @intFromEnum(month_day.month),
+            .month = @backingInt(month_day.month),
             .day = month_day.day_index + 1,
             .hour = day_seconds.getHoursIntoDay(),
             .min = day_seconds.getMinutesIntoHour(),
             .sec = day_seconds.getSecondsIntoMinute(),
         };
+    }
+
+    pub fn format(
+        dt: Datetime,
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
+        try writer.print(
+            "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}",
+            .{ dt.year, dt.month, dt.day, dt.hour, dt.min, dt.sec },
+        );
     }
 };

@@ -174,18 +174,23 @@ pub const Header = struct {
     message_type: Type,
     flags: Flags = .{},
     session_id: u32,
+    messages_count: u16 = 0,
+
+    pub const size: usize = 14;
 
     pub fn parse(rdr: *Io.Reader) !Header {
         const device_id = try rdr.takeInt(u48, .little);
         const message_type = std.enums.fromInt(Type, try rdr.takeByte()) orelse return error.InvalidMessageType;
         const flags: Flags = @bitCast(try rdr.takeByte());
         const session_id = try rdr.takeInt(u32, .little);
+        const count = try rdr.takeInt(u16, .little);
 
         return .{
             .device_id = device_id,
             .message_type = message_type,
             .flags = flags,
             .session_id = session_id,
+            .messages_count = count,
         };
     }
 
@@ -194,6 +199,7 @@ pub const Header = struct {
         try w.writeByte(@backingInt(self.message_type));
         try w.writeByte(@bitCast(self.flags));
         try w.writeInt(u32, self.session_id, .little);
+        try w.writeInt(u16, self.messages_count, .little);
     }
 
     test {
@@ -207,7 +213,7 @@ pub const Header = struct {
             .flags = .{ .state = true },
         };
 
-        var buf: [12]u8 = undefined;
+        var buf: [Header.size]u8 = undefined;
         var w = Io.Writer.fixed(&buf);
         try h.encode(&w);
 

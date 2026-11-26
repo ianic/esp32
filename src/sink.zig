@@ -138,10 +138,9 @@ fn udpSink(io: Io, root_dir: Io.Dir) !void {
         if (prev_ts) |pts| {
             // Always replace last record
             try fw.seekTo(try file.length(io) - record_len);
-            const count = try rdr.takeInt(u16, .little);
             // If previous record is found in update packet
             var continuation_found = false;
-            for (0..count) |_| {
+            for (0..header.messages_count) |_| {
                 const rec_bytes = try rdr.take(record_len);
                 const rec_ts = mem.readInt(u32, rec_bytes[0..4], .little);
                 if (continuation_found) {
@@ -154,14 +153,14 @@ fn udpSink(io: Io, root_dir: Io.Dir) !void {
         }
         if (appended_records > 0) {
             log.debug(
-                "{x}-{x}/{d} update: {}, received: {}, rel. ts: {}",
+                "{x}-{x} {f}  {f}  update: {}/{}",
                 .{
                     header.device_id,
                     @backingInt(header.message_type),
-                    header.session_id,
+                    Datetime.fromUnix(header.session_id),
+                    Datetime.fromUnix(last_ts),
                     appended_records,
-                    0,
-                    last_ts - header.session_id,
+                    header.messages_count,
                 },
             );
         } else {
@@ -178,8 +177,7 @@ fn udpSink(io: Io, root_dir: Io.Dir) !void {
             assert(state_header.device_id == header.device_id);
             if (state_header.session_id != header.session_id) continue;
 
-            const count = try rdr.takeInt(u16, .little);
-            for (0..count) |i| {
+            for (0..state_header.messages_count) |i| {
                 const rec_bytes = try rdr.take(record_len);
                 const rec_ts = mem.readInt(u32, rec_bytes[0..4], .little);
                 if (i == 0) if (prev_ts) |pts| if (rec_ts > pts) {
@@ -194,14 +192,14 @@ fn udpSink(io: Io, root_dir: Io.Dir) !void {
                 }
             }
             log.debug(
-                "{x}-{x}/{d} state appended: {}, received: {}, rel. ts: {}",
+                "{x}-{x} {f}  {f} state: {}/{}",
                 .{
                     header.device_id,
                     @backingInt(header.message_type),
-                    header.session_id,
+                    Datetime.fromUnix(header.session_id),
+                    Datetime.fromUnix(last_ts),
                     appended_records,
-                    count,
-                    last_ts - header.session_id,
+                    state_header.messages_count,
                 },
             );
         }
@@ -265,3 +263,38 @@ pub fn joinMcast(fd: std.os.linux.socket_t, addr: Io.net.IpAddress) !void {
 
 // http://your-api.com/data.csv?from=${__from}&to=${__to}
 // ${__from:date:seconds}
+
+pub const Datetime = struct {
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    min: u8,
+    sec: u8,
+
+    pub fn fromUnix(ts: u32) Datetime {
+        const epoch_seconds: std.time.epoch.EpochSeconds = .{ .secs = ts };
+        const epoch_day = epoch_seconds.getEpochDay();
+        const day_seconds = epoch_seconds.getDaySeconds();
+        const year_day = epoch_day.calculateYearDay();
+        const month_day = year_day.calculateMonthDay();
+        return .{
+            .year = year_day.year,
+            .month = @backingInt(month_day.month),
+            .day = month_day.day_index + 1,
+            .hour = day_seconds.getHoursIntoDay(),
+            .min = day_seconds.getMinutesIntoHour(),
+            .sec = day_seconds.getSecondsIntoMinute(),
+        };
+    }
+
+    pub fn format(
+        dt: Datetime,
+        writer: *std.Io.Writer,
+    ) std.Io.Writer.Error!void {
+        try writer.print(
+            "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}",
+            .{ dt.year, dt.month, dt.day, dt.hour, dt.min, dt.sec },
+        );
+    }
+};
