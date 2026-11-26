@@ -57,10 +57,14 @@ fn onConnect_(io: Io, gpa: mem.Allocator, conn: Io.net.Stream, root_dir: Io.Dir)
 
     const target = request.head.target;
     const query_pos = std.mem.indexOfScalar(u8, target, '?');
-    const device_id = target[if (target[0] == '/') 1 else 0..if (query_pos) |qp| qp else target.len];
+    const file_path = target[if (target[0] == '/') 1 else 0..if (query_pos) |qp| qp else target.len];
+    const message_type: msg.Type = if (std.mem.indexOfScalar(u8, file_path, '-')) |index|
+        @fromBackingInt(@intCast(try std.fmt.parseInt(u8, file_path[index + 1 ..], 16)))
+    else
+        .temperature_reading;
+
     var from_ts: u32 = 0;
     var to_ts: u32 = std.math.maxInt(u32);
-
     if (query_pos) |qp| {
         var pairs = std.mem.splitSequence(u8, target[qp + 1 ..], "&");
         while (pairs.next()) |pair| {
@@ -75,7 +79,7 @@ fn onConnect_(io: Io, gpa: mem.Allocator, conn: Io.net.Stream, root_dir: Io.Dir)
         }
     }
 
-    const dir = try root_dir.openDir(io, device_id, .{ .iterate = true });
+    const dir = try root_dir.openDir(io, file_path, .{ .iterate = true });
     defer dir.close(io);
 
     var wr: Io.Writer.Allocating = .init(gpa);
@@ -85,23 +89,28 @@ fn onConnect_(io: Io, gpa: mem.Allocator, conn: Io.net.Stream, root_dir: Io.Dir)
     const Ctx = struct {
         w: *Io.Writer,
         count: usize = 0,
-        fn handle(ptr: *anyopaque, rec: msg.Temperature) anyerror!void {
+        fn handle(ptr: *anyopaque, rec: msg.Record) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (rec.celsius() < 0 and rec.ts < 1784166457) {
-                return;
+            switch (rec) {
+                .temperature_reading => |tr| {
+                    if (tr.celsius() < 0 and tr.ts < 1784166457) {
+                        return;
+                    }
+                    if (tr.isEmpty()) {
+                        log.warn("empty record at position {}", .{self.count});
+                        return;
+                    }
+                },
+                else => {},
             }
-            if (rec.isEmpty()) {
-                log.warn("empty record at position {}", .{self.count});
-                return;
-            }
-            try self.w.print("{},{}\n", .{ rec.ts, rec.celsius() });
+            try self.w.print("{f}\n", .{rec});
             self.count += 1;
         }
     };
     var ctx: Ctx = .{ .w = w };
 
-    try w.print("timestamp,temperature\n", .{});
-    try msg.iterate(msg.Temperature, gpa, io, dir, from_ts, to_ts, &ctx, Ctx.handle);
+    try w.print("{f}\n", .{message_type});
+    try msg.iterate(message_type, gpa, io, dir, from_ts, to_ts, &ctx, Ctx.handle);
     try w.flush();
     try request.respond(w.buffered(), .{});
 

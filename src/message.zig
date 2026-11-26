@@ -162,6 +162,45 @@ pub const Type = enum(u8) {
             .thermostat_reading => 8,
         };
     }
+
+    pub fn format(self: Type, w: *Io.Writer) Io.Writer.Error!void {
+        switch (self) {
+            .temperature_reading => try w.print("timestamp,temperature", .{}),
+            .thermostat_reading => try w.print("timestamp,current,target,heating", .{}),
+        }
+    }
+};
+
+pub const Record = union(Type) {
+    temperature_reading: Temperature,
+    thermostat_reading: Thermostat,
+
+    pub fn parse(t: Type, r: *Io.Reader) !Record {
+        return switch (t) {
+            .temperature_reading => .{ .temperature_reading = try Temperature.parse(r) },
+            .thermostat_reading => .{ .thermostat_reading = try Thermostat.parse(r) },
+        };
+    }
+
+    pub fn ts(self: Record) u32 {
+        return switch (self) {
+            .temperature_reading => |rec| rec.ts,
+            .thermostat_reading => |rec| rec.ts,
+        };
+    }
+
+    pub fn format(self: Record, w: *Io.Writer) Io.Writer.Error!void {
+        switch (self) {
+            .temperature_reading => |rec| try w.print(
+                "{},{}",
+                .{ rec.ts, rec.celsius() },
+            ),
+            .thermostat_reading => |rec| try w.print(
+                "{},{},{},{}",
+                .{ rec.ts, rec.current.celsius(), @as(f64, @floatFromInt(rec.target)) / 2, rec.heating },
+            ),
+        }
+    }
 };
 
 pub const Header = struct {
@@ -236,15 +275,18 @@ test {
     _ = Thermostat;
 }
 
+// Iterate through all files in the folder finding files where ts is
+// between from_ts and to_ts. Then for each record in the file (where
+// ts is between from and to) call callback with that record.
 pub fn iterate(
-    comptime T: type,
+    message_type: Type,
     gpa: mem.Allocator,
     io: Io,
     dir: Io.Dir,
     from_ts: u32,
     to_ts: u32,
     ctx: *anyopaque,
-    callback: *const fn (*anyopaque, T) anyerror!void,
+    callback: *const fn (*anyopaque, Record) anyerror!void,
 ) !void {
     var walker = try dir.walk(gpa);
     defer walker.deinit();
@@ -283,13 +325,13 @@ pub fn iterate(
         const rdr = &fr.interface;
 
         while (true) {
-            const rec = T.parse(rdr) catch |err| switch (err) {
+            const rec = Record.parse(message_type, rdr) catch |err| switch (err) {
                 error.EndOfStream => break,
                 else => |e| return e,
             };
             //if (rec.value() < 0) continue;
-            if (rec.ts < from_ts) continue;
-            if (rec.ts > to_ts) break;
+            if (rec.ts() < from_ts) continue;
+            if (rec.ts() > to_ts) break;
             try callback(ctx, rec);
         }
     }
@@ -325,28 +367,28 @@ test iterate {
         count: usize = 0,
         min_ts: u32 = std.math.maxInt(u32),
         max_ts: u32 = 0,
-        fn handle(ptr: *anyopaque, rec: Temperature) anyerror!void {
+        fn handle(ptr: *anyopaque, rec: Record) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            self.min_ts = @min(rec.ts, self.min_ts);
-            self.max_ts = @max(rec.ts, self.max_ts);
+            self.min_ts = @min(rec.ts(), self.min_ts);
+            self.max_ts = @max(rec.ts(), self.max_ts);
             self.count += 1;
         }
     };
 
     var ctx: Ctx = .{};
-    try iterate(Temperature, gpa, io, tmp.dir, 0, 100, &ctx, Ctx.handle);
+    try iterate(.temperature_reading, gpa, io, tmp.dir, 0, 100, &ctx, Ctx.handle);
     try testing.expectEqual(100, ctx.count);
     try testing.expectEqual(1, ctx.min_ts);
     try testing.expectEqual(100, ctx.max_ts);
 
     ctx = .{};
-    try iterate(Temperature, gpa, io, tmp.dir, 55, 74, &ctx, Ctx.handle);
+    try iterate(.temperature_reading, gpa, io, tmp.dir, 55, 74, &ctx, Ctx.handle);
     try testing.expectEqual(20, ctx.count);
     try testing.expectEqual(55, ctx.min_ts);
     try testing.expectEqual(74, ctx.max_ts);
 
     ctx = .{};
-    try iterate(Temperature, gpa, io, tmp.dir, 95, 100, &ctx, Ctx.handle);
+    try iterate(.temperature_reading, gpa, io, tmp.dir, 95, 100, &ctx, Ctx.handle);
     try testing.expectEqual(6, ctx.count);
     try testing.expectEqual(95, ctx.min_ts);
     try testing.expectEqual(100, ctx.max_ts);
