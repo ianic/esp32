@@ -6,6 +6,33 @@ pub fn build(b: *std.Build) !void {
 
     buildEsp32(b, optimize, project);
     buildHost(b, optimize);
+
+    { // zig build test
+        const main_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("main/test.zig"),
+                .target = b.graph.host,
+                .optimize = optimize,
+                .imports = &.{
+                    .{ .name = "msg", .module = b.modules.get("msg").? },
+                },
+            }),
+        });
+        const run_main_tests = b.addRunArtifact(main_tests);
+
+        const src_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/message.zig"),
+                .target = b.graph.host,
+                .optimize = optimize,
+            }),
+        });
+        const run_src_tests = b.addRunArtifact(src_tests);
+
+        const test_step = b.step("test", "Run tests");
+        test_step.dependOn(&run_main_tests.step);
+        test_step.dependOn(&run_src_tests.step);
+    }
 }
 
 fn buildEsp32(b: *std.Build, optimize: std.builtin.OptimizeMode, project: []const u8) void {
@@ -211,6 +238,7 @@ fn buildHost(b: *std.Build, optimize: std.builtin.OptimizeMode) void {
 
     const binaries = [_][]const u8{
         "sink",
+        "config",
         //"state",
         //"server",
     };

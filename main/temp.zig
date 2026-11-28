@@ -10,10 +10,10 @@ const msg = @import("msg");
 var wifi: @import("WiFi.zig") = .{};
 const TempSensor = @import("temp_sensor.zig").TempSensor;
 const SensorHealth = @import("temp_sensor.zig").SensorHealth;
-const Target = @import("temp_sensor.zig").Target;
 const Relay = @import("temp_sensor.zig").Relay;
 const Readings = msg.RingBuffer(msg.Thermostat);
 const message_type = msg.Type.thermostat_reading;
+var config: msg.ThermostatConfig = .default;
 
 var device_id: u48 = 0;
 var session_id: u32 = 0;
@@ -100,7 +100,12 @@ fn readTemp(ts: TempSensor, hnd: task.Handle) !void {
 const temp_sensor_pin: idf.gpio.Num() = .@"10";
 const temp_notification_index = 0;
 const socket_notification_index = 1;
-const ota_notification_index = 2;
+const event_notification_index = 2;
+const NotificationEvent = enum(u32) {
+    config_update,
+    ota,
+};
+
 const clear_none = 0;
 const clear_all = 0xff_ff_ff_ff;
 
@@ -125,17 +130,26 @@ fn master() !void {
     });
     const readings_buf = try gpa.alloc(msg.Thermostat, count);
     var readings: Readings = .init(readings_buf);
-    var relay: Relay = .{ .target = .default };
+    var relay: Relay = .{ .config = config };
 
     var net_buf: [128]u8 = undefined;
     var led_on: u1 = 0;
     while (true) {
         var val: u32 = 0;
 
-        if (task.notifyWait(ota_notification_index, clear_none, clear_all, &val, 0)) {
-            log.info("ota notification restarting", .{});
-            sys.esp_restart();
-            return;
+        if (task.notifyWait(event_notification_index, clear_none, clear_all, &val, 0)) {
+            const event: NotificationEvent = @fromBackingInt(val);
+            switch (event) {
+                .ota => {
+                    log.info("ota notification restarting", .{});
+                    sys.esp_restart();
+                    return;
+                },
+                .config_update => {
+                    log.info("relay config update: {}", .{config});
+                    relay.config = config;
+                },
+            }
         }
 
         if (task.notifyWait(temp_notification_index, clear_none, clear_all, &val, 0)) {
@@ -161,18 +175,9 @@ fn master() !void {
                 log.err("send update failed {}", .{err});
                 continue;
             };
-            // log.debug("{d} got reading: {d} in °C: {d} and {d}/16 readings: {d} {}", .{
-            //     reading.ts,
-            //     reading.temp.reading,
-            //     reading.temp.reading / 16,
-            //     reading.temp.reading % 16,
-            //     readings.count(),
-            //     readings.sequenceRange(),
-            // });
-            {
-                led_on ^= 1;
-                idf.gpio.Level.set(led_pin, led_on) catch {};
-            }
+
+            led_on ^= 1;
+            idf.gpio.Level.set(led_pin, led_on) catch {};
         }
 
         if (task.notifyWait(socket_notification_index, clear_none, clear_all, &val, rtos.msToTicks(500))) {
@@ -263,22 +268,95 @@ fn acceptWorker(ptr: ?*anyopaque) callconv(.c) void {
 }
 
 fn accept(hnd: task.Handle) !void {
-    var addr: lwip.SockAddrIn = undefined;
-    addr.sin_family = sys.AF_INET;
-    addr.sin_port = lwip.htons(4243);
-    addr.sin_addr.s_addr = idf.sys.ipaddr_addr("0.0.0.0");
+    var state_addr: lwip.SockAddrIn = undefined;
+    state_addr.sin_family = sys.AF_INET;
+    state_addr.sin_port = lwip.htons(4243);
+    state_addr.sin_addr.s_addr = idf.sys.ipaddr_addr("0.0.0.0");
+    var state_socket = try lwip.Socket.create(idf.sys.AF_INET, sys.SOCK_STREAM, 0);
+    try state_socket.bind(@ptrCast(&state_addr), @sizeOf(lwip.SockAddrIn));
+    try state_socket.listen(1);
 
-    var tcp_socket = try lwip.Socket.create(idf.sys.AF_INET, sys.SOCK_STREAM, 0);
-    try tcp_socket.bind(@ptrCast(&addr), @sizeOf(lwip.SockAddrIn));
-    try tcp_socket.listen(1);
+    var config_addr: lwip.SockAddrIn = .{
+        .sin_family = sys.AF_INET,
+        .sin_port = lwip.htons(4245),
+        .sin_addr = .{ .s_addr = idf.sys.ipaddr_addr("0.0.0.0") },
+    };
+    var config_socket = try lwip.Socket.create(idf.sys.AF_INET, sys.SOCK_STREAM, 0);
+    try config_socket.bind(@ptrCast(&config_addr), @sizeOf(lwip.SockAddrIn));
+    try config_socket.listen(1);
+
+    var poll_fds: [2]sys.struct_pollfd = .{
+        .{ .fd = state_socket.fd, .events = sys.POLLIN },
+        .{ .fd = config_socket.fd, .events = sys.POLLIN },
+    };
 
     while (true) {
-        const conn = try tcp_socket.accept(null, null);
-        task.notify(hnd, @intCast(conn.fd), sys.eSetValueWithoutOverwrite, socket_notification_index) catch |err| {
-            try conn.close();
-            log.err("accept {s}", .{@errorName(err)});
-        };
+        const ret = sys.lwip_poll(&poll_fds, 2, -1);
+        if (ret < 0) {
+            const errno = sys.__errno();
+            if (errno == sys.EINTR) continue;
+            log.err("lwip_poll returned errno: {}", .{errno.*});
+            break;
+        }
+        for (poll_fds) |p| {
+            if (p.revents & @as(c_short, sys.POLLIN) > 0) {
+                if (p.fd == state_socket.fd) {
+                    const conn = try state_socket.accept(null, null);
+                    task.notify(
+                        hnd,
+                        @intCast(conn.fd),
+                        sys.eSetValueWithoutOverwrite,
+                        socket_notification_index,
+                    ) catch |err| {
+                        try conn.close();
+                        log.err("notify {s}", .{@errorName(err)});
+                    };
+                } else if (p.fd == config_socket.fd) {
+                    const conn = try config_socket.accept(null, null);
+
+                    // write current config
+                    var buf: [4]u8 = undefined;
+                    std.mem.writeInt(u32, &buf, @bitCast(config), .little);
+                    var n: usize = 0;
+                    while (n < 4) {
+                        n += try conn.write(buf[n..]);
+                    }
+
+                    // read new
+                    n = 0;
+                    while (n < 4) {
+                        const m = try conn.read(buf[n..]);
+                        if (m == 0) break;
+                        n += m;
+                    }
+                    if (n == 4) {
+                        const config_update: msg.ThermostatConfig = @bitCast(buf);
+                        if (config_update.valid()) {
+                            config = config_update;
+                            log.info("received new config: {}", .{config});
+                            try task.notify(
+                                hnd,
+                                @backingInt(NotificationEvent.config_update),
+                                idf.sys.eSetValueWithOverwrite,
+                                event_notification_index,
+                            );
+                        }
+                    }
+                    try conn.close();
+                }
+            } else if (p.revents & @as(c_short, sys.POLLERR | sys.POLLHUP | sys.POLLNVAL) > 0) {
+                log.err("poll socket error fd: {}, revents: {b}", .{ p.fd, p.revents });
+            }
+        }
     }
+
+    // while (true) {
+    //     const conn = try state_socket.accept(null, null);
+    //     task.notify(hnd, @intCast(conn.fd), sys.eSetValueWithoutOverwrite, socket_notification_index) catch |err| {
+    //         try conn.close();
+    //         log.err("accept {s}", .{@errorName(err)});
+    //     };
+    // }
 }
 
 pub const panic = idf.esp_panic.panic;
@@ -291,10 +369,10 @@ pub const std_options: std.Options = .{
 };
 
 fn startHttpServer(hnd: task.Handle) !void {
-    var config = sys.zig_httpd_default_config();
-    config.global_user_ctx = hnd;
+    var http_config = sys.zig_httpd_default_config();
+    http_config.global_user_ctx = hnd;
 
-    const server = try idf.http.Server.start(&config);
+    const server = try idf.http.Server.start(&http_config);
 
     const root_uri = sys.httpd_uri_t{
         .uri = "/",
@@ -356,7 +434,12 @@ fn handleUpdate(req: [*c]sys.httpd_req_t) !void {
             log.info("ota update ok", .{});
             try idf.http.Server.Response.sendStr(req, @ptrCast(&buf));
 
-            try task.notify(hnd, 0, idf.sys.eSetValueWithOverwrite, ota_notification_index);
+            try task.notify(
+                hnd,
+                @backingInt(NotificationEvent.ota),
+                idf.sys.eSetValueWithOverwrite,
+                event_notification_index,
+            );
         }
     }
 }
@@ -374,11 +457,11 @@ fn getKey(query_str: []const u8, key: []const u8) ?[]const u8 {
 }
 
 fn otaUpdate(url: [*c]const u8) !void {
-    const config: sys.esp_http_client_config_t = .{
+    const http_config: sys.esp_http_client_config_t = .{
         .url = url,
     };
     const ota_config: sys.esp_https_ota_config_t = .{
-        .http_config = &config,
+        .http_config = &http_config,
     };
     try idf.err.espCheckError(sys.esp_https_ota(@ptrCast(&ota_config)));
 }

@@ -130,7 +130,9 @@ pub const Thermostat = struct {
     }
 
     pub fn equal(a: Thermostat, b: Thermostat) bool {
-        return @abs(a.current.value() - b.current.value()) <= 1;
+        return (@abs(a.current.value() - b.current.value()) <= 1) and
+            (a.target == b.target) and
+            (a.heating == b.heating);
     }
 
     test {
@@ -268,13 +270,6 @@ pub const Header = struct {
     }
 };
 
-test {
-    _ = Temperature;
-    _ = TemperatureSensor;
-    _ = Header;
-    _ = Thermostat;
-}
-
 // Iterate through all files in the folder finding files where ts is
 // between from_ts and to_ts. Then for each record in the file (where
 // ts is between from and to) call callback with that record.
@@ -392,4 +387,69 @@ test iterate {
     try testing.expectEqual(6, ctx.count);
     try testing.expectEqual(95, ctx.min_ts);
     try testing.expectEqual(100, ctx.max_ts);
+}
+
+pub const ThermostatConfig = packed struct {
+    day: u8, // 1/2 celsisus
+    night: u8,
+    day_from: u8, // 1/2 hour
+    day_to: u8,
+
+    pub const default: ThermostatConfig = .{
+        .day = 22 * 2,
+        .night = 15 * 2,
+        .day_from = 7 * 2,
+        .day_to = 23 * 2,
+    };
+
+    pub fn get(self: ThermostatConfig, ts: u32) u8 {
+        const sec = ts % 86400;
+        const sec_from: u32 = @as(u32, self.day_from) * 1800;
+        const sec_to: u32 = @as(u32, self.day_to) * 1800;
+        if ((sec_from < sec_to and (sec >= sec_from and sec < sec_to)) or
+            (sec_from > sec_to and (sec >= sec_from or sec < sec_to)))
+        {
+            return self.day;
+        }
+        return self.night;
+    }
+
+    pub fn valid(self: ThermostatConfig) bool {
+        return (self.day >= self.night and self.day <= 40 * 2) and
+            (self.day_from <= 48 and self.day_to <= 48);
+    }
+
+    test {
+        var t: ThermostatConfig = .{
+            .day = 22 * 2,
+            .night = 15 * 2,
+            .day_from = 7 * 2,
+            .day_to = 23 * 2,
+        };
+        try testing.expectEqual(15 * 2, t.get(0));
+        try testing.expectEqual(15 * 2, t.get(7 * 3600 - 1));
+        try testing.expectEqual(22 * 2, t.get(7 * 3600));
+        try testing.expectEqual(22 * 2, t.get(23 * 3600 - 1));
+        try testing.expectEqual(15 * 2, t.get(23 * 3600));
+        t = .{
+            .day = 22 * 2,
+            .night = 15 * 2,
+            .day_from = 10 * 2,
+            .day_to = 1 * 2,
+        };
+        try testing.expectEqual(22 * 2, t.get(0));
+        try testing.expectEqual(22 * 2, t.get(1 * 3600 - 1));
+        try testing.expectEqual(15 * 2, t.get(1 * 3600));
+        try testing.expectEqual(15 * 2, t.get(10 * 3600 - 1));
+        try testing.expectEqual(22 * 2, t.get(10 * 3600));
+        try testing.expectEqual(22 * 2, t.get(23 * 3600));
+    }
+};
+
+test {
+    _ = Temperature;
+    _ = TemperatureSensor;
+    _ = Header;
+    _ = Thermostat;
+    _ = ThermostatConfig;
 }

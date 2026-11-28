@@ -3,6 +3,7 @@ const idf = @import("idf");
 const gpio = idf.gpio;
 const Pin = gpio.Num();
 const testing = std.testing;
+const msg = @import("msg");
 
 const OneWire = struct {
     pin: Pin,
@@ -146,11 +147,6 @@ pub const TempSensor = struct {
     }
 };
 
-test {
-    _ = TempSensor;
-    _ = SensorHealth;
-}
-
 pub const SensorHealth = struct {
     measurements: u32 = 0,
     successes: u32 = 0,
@@ -201,66 +197,16 @@ pub const SensorHealth = struct {
     }
 };
 
-pub const Target = struct {
-    day: u8, // 1/2 celsisus
-    night: u8,
-    day_from: u8, // 1/2 hour
-    day_to: u8,
-
-    pub const default: Target = .{
-        .day = 22 * 2,
-        .night = 15 * 2,
-        .day_from = 7 * 2,
-        .day_to = 23 * 2,
-    };
-
-    pub fn get(self: Target, ts: u32) u8 {
-        const sec = ts % 86400;
-        const sec_from: u32 = @as(u32, self.day_from) * 1800;
-        const sec_to: u32 = @as(u32, self.day_to) * 1800;
-        if ((sec_from < sec_to and (sec >= sec_from and sec < sec_to)) or
-            (sec_from > sec_to and (sec >= sec_from or sec < sec_to)))
-        {
-            return self.day;
-        }
-        return self.night;
-    }
-
-    test {
-        var t: Target = .{
-            .day = 22 * 2,
-            .night = 15 * 2,
-            .day_from = 7 * 2,
-            .day_to = 23 * 2,
-        };
-        try testing.expectEqual(15 * 2, t.get(0));
-        try testing.expectEqual(15 * 2, t.get(7 * 3600 - 1));
-        try testing.expectEqual(22 * 2, t.get(7 * 3600));
-        try testing.expectEqual(22 * 2, t.get(23 * 3600 - 1));
-        try testing.expectEqual(15 * 2, t.get(23 * 3600));
-        t = .{
-            .day = 22 * 2,
-            .night = 15 * 2,
-            .day_from = 10 * 2,
-            .day_to = 1 * 2,
-        };
-        try testing.expectEqual(22 * 2, t.get(0));
-        try testing.expectEqual(22 * 2, t.get(1 * 3600 - 1));
-        try testing.expectEqual(15 * 2, t.get(1 * 3600));
-        try testing.expectEqual(15 * 2, t.get(10 * 3600 - 1));
-        try testing.expectEqual(22 * 2, t.get(10 * 3600));
-        try testing.expectEqual(22 * 2, t.get(23 * 3600));
-    }
-};
-
 pub const Relay = struct {
     last_change: u32 = 0,
     heating: u1 = 0,
-    target: Target,
+    config: msg.ThermostatConfig,
 
     pub fn set(self: *Relay, ts: u32, temp: u16) struct { u8, u1, bool } {
-        const target: u8 = self.target.get(ts);
-        const target_temp: u16 = @as(u16, target) * 4;
+        // target is in 1/2 Celsius degree
+        // temp is in 1/16 Celsius degree
+        const target: u8 = self.config.get(ts);
+        const target_temp: u16 = @as(u16, target) * 8;
         var changed = false;
         if (ts - self.last_change >= 60) {
             if (target_temp > temp and self.heating == 0 and target_temp - temp >= 4) {
@@ -278,27 +224,27 @@ pub const Relay = struct {
     }
 
     test {
-        const target: Target = .{
+        const config: msg.ThermostatConfig = .{
             .day = 22 * 2,
             .night = 15 * 2,
             .day_from = 7 * 2,
             .day_to = 23 * 2,
         };
-        var r: Relay = .{ .target = target };
-        _, _, var changed = r.set(0, 20 * 8);
+        var r: Relay = .{ .config = config };
+        _, _, var changed = r.set(0, 20 * 16);
         try testing.expect(!changed);
-        _, _, changed = r.set(0, 10 * 8);
+        _, _, changed = r.set(0, 10 * 16);
         try testing.expect(!changed);
         try testing.expect(r.heating == 0);
-        _, _, changed = r.set(60, 10 * 8);
+        _, _, changed = r.set(60, 10 * 16);
         try testing.expect(changed);
         try testing.expect(r.heating == 1);
-        _, _, changed = r.set(119, 22 * 8);
+        _, _, changed = r.set(119, 22 * 16);
         try testing.expect(!changed);
-        _, _, changed = r.set(120, 15 * 8);
+        _, _, changed = r.set(120, 15 * 16);
         try testing.expect(!changed);
         try testing.expect(r.heating == 1);
-        _, _, changed = r.set(120, 15 * 8 + 4);
+        _, _, changed = r.set(120, 15 * 16 + 4);
         try testing.expect(changed);
         try testing.expect(r.heating == 0);
         try testing.expectEqual(120, r.last_change);
@@ -306,6 +252,7 @@ pub const Relay = struct {
 };
 
 test {
-    _ = Target;
+    _ = TempSensor;
+    _ = SensorHealth;
     _ = Relay;
 }
