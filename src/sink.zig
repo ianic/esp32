@@ -10,42 +10,54 @@ const msg = @import("message.zig");
 pub fn main(init: std.process.Init) !void {
     const io = init.io;
     const gpa = init.gpa;
-
     const root_dir = try std.Io.Dir.openDirAbsolute(io, "/home/ianic/data", .{ .iterate = true });
     defer root_dir.close(io);
 
+    // start http server and udp listener concurrently
     const Result = union(enum) {
-        a: anyerror!void,
-        b: anyerror!void,
+        http: anyerror!void,
+        udp: anyerror!void,
     };
     var results: [2]Result = undefined;
     var select = Io.Select(Result).init(io, &results);
     defer _ = select.cancel();
-    try select.concurrent(.a, httpServer, .{ io, gpa, root_dir });
-    try select.concurrent(.b, udpSink, .{ io, root_dir });
+    try select.concurrent(.http, serveHttp, .{ io, gpa, root_dir });
+    try select.concurrent(.udp, listenUdp, .{ io, root_dir });
     switch (try select.await()) {
-        .a => |ret| ret catch |err| log.err("http server exit with {}", .{err}),
-        .b => |ret| ret catch |err| log.err("udp sink exit with {}", .{err}),
+        .http => |ret| ret catch |err| log.err("http server exit with {}", .{err}),
+        .udp => |ret| ret catch |err| log.err("udp sink exit with {}", .{err}),
     }
 }
 
-fn httpServer(io: Io, gpa: mem.Allocator, root_dir: Io.Dir) !void {
+fn serveHttp(io: Io, gpa: mem.Allocator, root_dir: Io.Dir) !void {
     const addr = try std.Io.net.IpAddress.parse("0.0.0.0", 4244);
     var server = try addr.listen(io, .{ .reuse_address = true });
 
+    var handlers: Io.Group = .init;
+    defer handlers.cancel(io);
+
     while (true) {
         const conn = try server.accept(io);
-        _ = io.async(onConnect, .{ io, gpa, conn, root_dir });
+        handlers.concurrent(io, handleHttp, .{ io, gpa, conn, root_dir }) catch |err| {
+            conn.close(io);
+            return err;
+        };
     }
 }
 
-fn onConnect(io: Io, gpa: mem.Allocator, conn: Io.net.Stream, root_dir: Io.Dir) void {
-    onConnect_(io, gpa, conn, root_dir) catch |err| {
-        log.err("http connection failed {s}", .{@errorName(err)});
+fn handleHttp(io: Io, gpa: mem.Allocator, conn: Io.net.Stream, root_dir: Io.Dir) !void {
+    handleHttpFallible(io, gpa, conn, root_dir) catch |err| switch (err) {
+        error.Canceled => |e| return e,
+        else => log.err("http connection {}", .{err}),
     };
 }
 
-fn onConnect_(io: Io, gpa: mem.Allocator, conn: Io.net.Stream, root_dir: Io.Dir) !void {
+fn handleHttpFallible(
+    io: Io,
+    gpa: mem.Allocator,
+    conn: Io.net.Stream,
+    root_dir: Io.Dir,
+) !void {
     defer conn.close(io);
 
     var read_buffer: [1024]u8 = undefined;
@@ -120,100 +132,107 @@ fn onConnect_(io: Io, gpa: mem.Allocator, conn: Io.net.Stream, root_dir: Io.Dir)
     );
 }
 
-fn udpSink(io: Io, root_dir: Io.Dir) !void {
+fn listenUdp(io: Io, root_dir: Io.Dir) !void {
     const listen_addr = try std.Io.net.IpAddress.parse("0.0.0.0", 4242);
     const socket = try listen_addr.bind(io, .{ .mode = .dgram, .protocol = .udp });
     defer socket.close(io);
     try joinMcast(socket.handle, try std.Io.net.IpAddress.parse("224.0.0.1", 0));
 
-    var packet_buf: [65536]u8 = undefined;
-    var write_buf: [4096]u8 = undefined;
-
+    var packet_buf: [1460]u8 = undefined;
     while (true) {
         const packet = try socket.receive(io, &packet_buf);
-        var fr = std.Io.Reader.fixed(packet.data);
-        var rdr = &fr;
-
-        const header = try msg.Header.parse(rdr);
-        const file = try open(io, root_dir, header);
-        defer file.close(io);
-        const record_len = header.message_type.size();
-        const prev_ts = try secondToLast(record_len, io, file);
-        var fw = file.writer(io, &write_buf);
-        const w = &fw.interface;
-
-        var appended_records: usize = 0;
-        var last_ts: u32 = 0;
-        if (prev_ts) |pts| {
-            // Always replace last record
-            try fw.seekTo(try file.length(io) - record_len);
-            // If previous record is found in update packet
-            var continuation_found = false;
-            for (0..header.messages_count) |_| {
-                const rec_bytes = try rdr.take(record_len);
-                const rec_ts = mem.readInt(u32, rec_bytes[0..4], .little);
-                if (continuation_found) {
-                    try w.writeAll(rec_bytes);
-                    last_ts = rec_ts;
-                    appended_records += 1;
-                } else if (rec_ts == pts)
-                    continuation_found = true;
-            }
-        }
-        if (appended_records > 0) {
-            log.debug(
-                "{x}-{x} {f}  {f}  update: {}/{}",
-                .{
-                    header.device_id,
-                    @backingInt(header.message_type),
-                    Datetime.fromUnix(header.session_id),
-                    Datetime.fromUnix(last_ts),
-                    appended_records,
-                    header.messages_count,
-                },
-            );
-        } else {
-            // read full state
-            try fw.seekTo(try file.length(io));
-            var addr = packet.from;
-            addr.setPort(4243);
-            const conn = try addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
-            defer conn.close(io);
-            var soc_rdr = conn.reader(io, &packet_buf);
-            rdr = &soc_rdr.interface;
-
-            const state_header = try msg.Header.parse(rdr);
-            assert(state_header.device_id == header.device_id);
-            if (state_header.session_id != header.session_id) continue;
-
-            for (0..state_header.messages_count) |i| {
-                const rec_bytes = try rdr.take(record_len);
-                const rec_ts = mem.readInt(u32, rec_bytes[0..4], .little);
-                if (i == 0) if (prev_ts) |pts| if (rec_ts > pts) {
-                    // If there is gap between last and new state add empty record
-                    for (0..record_len) |_|
-                        try w.writeByte(0);
-                };
-                if (prev_ts == null or rec_ts > prev_ts.?) {
-                    try w.writeAll(rec_bytes);
-                    last_ts = rec_ts;
-                    appended_records += 1;
-                }
-            }
-            log.debug(
-                "{x}-{x} {f}  {f} state: {}/{}",
-                .{
-                    header.device_id,
-                    @backingInt(header.message_type),
-                    Datetime.fromUnix(header.session_id),
-                    Datetime.fromUnix(last_ts),
-                    appended_records,
-                    state_header.messages_count,
-                },
-            );
-        }
-        try fw.flush();
+        handleUdpPacket(io, root_dir, packet) catch |err| switch (err) {
+            error.Canceled => |e| return e,
+            else => log.err("udp packet handler {}", .{err}),
+        };
     }
+}
+
+fn handleUdpPacket(io: Io, root_dir: Io.Dir, packet: Io.net.IncomingMessage) !void {
+    var write_buf: [4096]u8 = undefined;
+    var fr = std.Io.Reader.fixed(packet.data);
+    var rdr = &fr;
+
+    const header = try msg.Header.parse(rdr);
+    const file = try open(io, root_dir, header);
+    defer file.close(io);
+    const record_len = header.message_type.size();
+    const prev_ts = try secondToLast(record_len, io, file);
+    var fw = file.writer(io, &write_buf);
+    const w = &fw.interface;
+
+    var appended_records: usize = 0;
+    var last_ts: u32 = 0;
+    if (prev_ts) |pts| {
+        // Always replace last record
+        try fw.seekTo(try file.length(io) - record_len);
+        // If previous record is found in update packet
+        var continuation_found = false;
+        for (0..header.messages_count) |_| {
+            const rec_bytes = try rdr.take(record_len);
+            const rec_ts = mem.readInt(u32, rec_bytes[0..4], .little);
+            if (continuation_found) {
+                try w.writeAll(rec_bytes);
+                last_ts = rec_ts;
+                appended_records += 1;
+            } else if (rec_ts == pts)
+                continuation_found = true;
+        }
+    }
+    if (appended_records > 0) {
+        log.debug(
+            "{x}-{x} {f}  {f}  update: {}/{}",
+            .{
+                header.device_id,
+                @backingInt(header.message_type),
+                Datetime.fromUnix(header.session_id),
+                Datetime.fromUnix(last_ts),
+                appended_records,
+                header.messages_count,
+            },
+        );
+    } else {
+        // read full state
+        try fw.seekTo(try file.length(io));
+        var addr = packet.from;
+        addr.setPort(4243);
+        const conn = try addr.connect(io, .{ .mode = .stream, .protocol = .tcp });
+        defer conn.close(io);
+        var reader_buf: [4096]u8 = undefined;
+        var soc_rdr = conn.reader(io, &reader_buf);
+        rdr = &soc_rdr.interface;
+
+        const state_header = try msg.Header.parse(rdr);
+        assert(state_header.device_id == header.device_id);
+        if (state_header.session_id != header.session_id) return;
+
+        for (0..state_header.messages_count) |i| {
+            const rec_bytes = try rdr.take(record_len);
+            const rec_ts = mem.readInt(u32, rec_bytes[0..4], .little);
+            if (i == 0) if (prev_ts) |pts| if (rec_ts > pts) {
+                // If there is gap between last and new state add empty record
+                for (0..record_len) |_|
+                    try w.writeByte(0);
+            };
+            if (prev_ts == null or rec_ts > prev_ts.?) {
+                try w.writeAll(rec_bytes);
+                last_ts = rec_ts;
+                appended_records += 1;
+            }
+        }
+        log.debug(
+            "{x}-{x} {f}  {f} state: {}/{}",
+            .{
+                header.device_id,
+                @backingInt(header.message_type),
+                Datetime.fromUnix(header.session_id),
+                Datetime.fromUnix(last_ts),
+                appended_records,
+                state_header.messages_count,
+            },
+        );
+    }
+    try fw.flush();
 }
 
 fn open(io: Io, root_dir: Io.Dir, header: msg.Header) !Io.File {
