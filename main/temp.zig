@@ -112,10 +112,9 @@ fn main() !void {
     _ = try task.create(masterC, "master", 4 * 1024, null, 2);
     // priority 19 above lwip
     _ = try task.create(readTempWorker, "read temp", 4 * 1024, null, 19);
-    _ = try task.create(acceptWorker, "socket accept", 4 * 1024, null, 2);
+    _ = try task.create(acceptWorker, "socket accept", 6 * 1024, null, 2);
 
-    try startHttpServer();
-
+    //try startHttpServer();
     try idf.err.espCheckError(sys.esp_ota_mark_app_valid_cancel_rollback());
 
     // log current active partition
@@ -298,31 +297,31 @@ fn acceptWorker(_: ?*anyopaque) callconv(.c) void {
     };
 }
 
-fn accept() !void {
-    var state_addr: lwip.SockAddrIn = undefined;
-    state_addr.sin_family = sys.AF_INET;
-    state_addr.sin_port = lwip.htons(4243);
-    state_addr.sin_addr.s_addr = idf.sys.ipaddr_addr("0.0.0.0");
-    var state_socket = try lwip.Socket.create(idf.sys.AF_INET, sys.SOCK_STREAM, 0);
-    try state_socket.bind(@ptrCast(&state_addr), @sizeOf(lwip.SockAddrIn));
-    try state_socket.listen(1);
-
-    var config_addr: lwip.SockAddrIn = .{
+fn tcpBind(port: u16) !lwip.Socket {
+    var addr: lwip.SockAddrIn = .{
         .sin_family = sys.AF_INET,
-        .sin_port = lwip.htons(4245),
+        .sin_port = lwip.htons(port),
         .sin_addr = .{ .s_addr = idf.sys.ipaddr_addr("0.0.0.0") },
     };
-    var config_socket = try lwip.Socket.create(idf.sys.AF_INET, sys.SOCK_STREAM, 0);
-    try config_socket.bind(@ptrCast(&config_addr), @sizeOf(lwip.SockAddrIn));
-    try config_socket.listen(1);
+    const socket = try lwip.Socket.create(sys.AF_INET, sys.SOCK_STREAM, 0);
+    try socket.bind(@ptrCast(&addr), @sizeOf(lwip.SockAddrIn));
+    try socket.listen(1);
+    return socket;
+}
 
-    var poll_fds: [2]sys.struct_pollfd = .{
+fn accept() !void {
+    const state_socket = try tcpBind(4243);
+    const config_socket = try tcpBind(4245);
+    const ota_socket = try tcpBind(4246);
+
+    var poll_fds: [3]sys.struct_pollfd = .{
         .{ .fd = state_socket.fd, .events = sys.POLLIN },
         .{ .fd = config_socket.fd, .events = sys.POLLIN },
+        .{ .fd = ota_socket.fd, .events = sys.POLLIN },
     };
 
     while (true) {
-        const ret = sys.lwip_poll(&poll_fds, 2, -1);
+        const ret = sys.lwip_poll(&poll_fds, poll_fds.len, -1);
         if (ret < 0) {
             const errno = sys.__errno();
             if (errno == sys.EINTR) continue;
@@ -345,11 +344,64 @@ fn accept() !void {
                         log.err("config socket master inbox send failed", .{});
                         try conn.close();
                     }
+                } else if (p.fd == ota_socket.fd) {
+                    const conn = try ota_socket.accept(null, null);
+                    handleOta(conn) catch |err| {
+                        log.err("ota {}", .{err});
+                    };
+                    const event: Event = .{ .restart = {} };
+                    if (!queue.send(inbox, &event, 0)) {
+                        log.err("master inbox send failed", .{});
+                    }
                 }
             } else if (p.revents & @as(c_short, sys.POLLERR | sys.POLLHUP | sys.POLLNVAL) > 0) {
                 log.err("poll socket error fd: {}, revents: {b}", .{ p.fd, p.revents });
             }
         }
+    }
+}
+
+fn handleOta(conn: lwip.Socket) !void {
+    defer conn.close() catch {};
+
+    const partition = sys.esp_ota_get_next_update_partition(null) orelse
+        return error.NoOtaPartition;
+    var ota_handle: sys.esp_ota_handle_t = undefined;
+    if (sys.esp_ota_begin(partition, sys.OTA_SIZE_UNKNOWN, &ota_handle) != sys.ESP_OK) {
+        return error.OtaBeginFailed;
+    }
+    errdefer _ = sys.esp_ota_abort(ota_handle);
+    log.info(
+        "ota partition: {s} size: {d} ",
+        .{ std.mem.span(@as([*c]const u8, &partition.*.label)), partition.*.size },
+    );
+
+    var total: usize = 0;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        var fill: usize = 0;
+        var chunk: usize = 0;
+        while (fill < buf.len) {
+            chunk = try conn.read(buf[fill..]);
+            if (chunk == 0) break;
+            fill += chunk;
+            total += chunk;
+        }
+        if (total > partition.*.size) {
+            return error.OtaPartitionOverflow;
+        }
+        if (sys.esp_ota_write(ota_handle, &buf, fill) != sys.ESP_OK) {
+            return error.OtaWriteFailed;
+        }
+        if (chunk == 0) break;
+    }
+
+    if (sys.esp_ota_end(ota_handle) != sys.ESP_OK) {
+        return error.OtaValidationFailed;
+    }
+    log.info("ota firmware size: {}", .{total});
+    if (sys.esp_ota_set_boot_partition(partition) != sys.ESP_OK) {
+        return error.SetBootPartitionFailed;
     }
 }
 
