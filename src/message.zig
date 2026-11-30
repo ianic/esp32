@@ -108,6 +108,7 @@ pub const Thermostat = struct {
     target: u8,
     heating: u1,
 
+    pub const bytes = 8; // 4 + 2 + 1 + 1
     pub fn parse(r: *Io.Reader) !Thermostat {
         const ts = try r.takeInt(u32, .little);
         const current = try r.takeInt(u16, .little);
@@ -160,8 +161,8 @@ pub const Type = enum(u8) {
 
     pub fn size(t: Type) usize {
         return switch (t) {
-            .temperature_reading => 6,
-            .thermostat_reading => 8,
+            .temperature_reading => Temperature.bytes,
+            .thermostat_reading => Thermostat.bytes,
         };
     }
 
@@ -217,7 +218,7 @@ pub const Header = struct {
     session_id: u32,
     messages_count: u16 = 0,
 
-    pub const size: usize = 14;
+    pub const bytes: usize = 14;
 
     pub fn parse(rdr: *Io.Reader) !Header {
         const device_id = try rdr.takeInt(u48, .little);
@@ -254,7 +255,7 @@ pub const Header = struct {
             .flags = .{ .state = true },
         };
 
-        var buf: [Header.size]u8 = undefined;
+        var buf: [Header.bytes]u8 = undefined;
         var w = Io.Writer.fixed(&buf);
         try h.encode(&w);
 

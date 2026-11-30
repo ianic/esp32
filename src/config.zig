@@ -21,9 +21,9 @@ pub fn main(init: std.process.Init) !void {
     log.info("received config: {}, valid: {}", .{ current_config, current_config.valid() });
 
     const config: msg.ThermostatConfig = .{
-        .day = 23 * 2,
+        .day = 21 * 2,
         .night = 20 * 2,
-        .day_from = 7 * 2,
+        .day_from = 6 * 2,
         .day_to = 23 * 2,
     };
     var wrt = conn.writer(io, &buf);

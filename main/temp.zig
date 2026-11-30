@@ -3,7 +3,9 @@ const idf = @import("idf");
 const sys = idf.sys;
 const lwip = idf.lwip;
 const rtos = idf.rtos;
+const gpio = idf.gpio;
 const task = rtos.Task;
+const queue = rtos.Queue;
 const log = std.log.scoped(.main);
 const msg = @import("msg");
 
@@ -13,17 +15,67 @@ const SensorHealth = @import("temp_sensor.zig").SensorHealth;
 const Relay = @import("temp_sensor.zig").Relay;
 const Readings = msg.RingBuffer(msg.Thermostat);
 const message_type = msg.Type.thermostat_reading;
-var config: msg.ThermostatConfig = .default;
+
+const temp_sensor_pin: gpio.Num() = .@"10";
+const led_pin: gpio.Num() = .@"21";
+const relay_pin: gpio.Num() = .@"9";
 
 var device_id: u48 = 0;
 var session_id: u32 = 0;
-var bcast: struct {
+var broadcast: struct {
+    const Self = @This();
+
     addr: lwip.SockAddrIn,
     socket: lwip.Socket,
-} = undefined;
 
-const led_pin: idf.gpio.Num() = .@"21";
-const relay_pin: idf.gpio.Num() = .@"9";
+    fn init(ip: [*c]const u8, port: u16) !Self {
+        const socket = try lwip.Socket.create(idf.sys.AF_INET, idf.sys.SOCK_DGRAM, 0);
+        const addr: lwip.SockAddrIn = .{
+            .sin_family = sys.AF_INET,
+            .sin_port = lwip.htons(port),
+            .sin_addr = .{ .s_addr = idf.sys.ipaddr_addr(ip) },
+        };
+        return .{
+            .socket = socket,
+            .addr = addr,
+        };
+    }
+
+    fn send(self: @This(), buf: []const u8) !void {
+        _ = try self.socket.sendTo(buf, 0, @ptrCast(&self.addr), @sizeOf(lwip.SockAddrIn));
+    }
+} = undefined;
+var led: struct {
+    const Self = @This();
+
+    pin: gpio.GpioNum,
+    level: u1 = 0,
+
+    fn init(pin: gpio.GpioNum) !Self {
+        try gpio.Direction.set(pin, .output);
+        try gpio.Level.set(pin, 0);
+        return .{
+            .pin = pin,
+        };
+    }
+
+    fn toggle(self: *Self) void {
+        self.level ^= 1;
+        gpio.Level.set(self.pin, self.level) catch |err| {
+            log.err("led toggle {s}", .{@errorName(err)});
+        };
+    }
+} = undefined;
+var readings: Readings = undefined;
+var relay: Relay = .{ .config = .default };
+var inbox: queue.Handle = undefined;
+
+const Event = union(enum) {
+    temperature: msg.TemperatureSensor,
+    state: lwip.Socket,
+    config: lwip.Socket,
+    restart: void,
+};
 
 export fn app_main() callconv(.c) void {
     main() catch |err| {
@@ -35,41 +87,50 @@ fn main() !void {
     try idf.nvs.flashInitOrErase();
     try wifi.initNvs();
 
-    {
-        bcast.socket = try lwip.Socket.create(idf.sys.AF_INET, idf.sys.SOCK_DGRAM, 0);
-        bcast.addr.sin_family = sys.AF_INET;
-        bcast.addr.sin_port = lwip.htons(4242);
-        bcast.addr.sin_addr.s_addr = idf.sys.ipaddr_addr("224.0.0.1");
-    }
     device_id = deviceID();
+    broadcast = try .init("224.0.0.1", 4242);
+    led = try .init(led_pin);
+    try gpio.Direction.set(relay_pin, .output);
 
-    try idf.gpio.Direction.set(led_pin, .output);
-    try idf.gpio.Direction.set(relay_pin, .output);
+    { // allocate readings in the largest heap free block
+        var heap = idf.heap.HeapCapsAllocator.init(.{ .@"32bit" = true });
+        const gpa = heap.allocator();
+        const count: usize = @min(
+            (heap.largestFreeBlock() - 32) / @sizeOf(msg.Thermostat),
+            std.math.maxInt(u16),
+        );
+        log.debug("allocating {} readings, {} bytes, {} largestFreeBlock", .{
+            count,
+            count * @sizeOf(msg.Thermostat),
+            heap.largestFreeBlock(),
+        });
+        const readings_buf = try gpa.alloc(msg.Thermostat, count);
+        readings = .init(readings_buf);
+    }
 
-    const master_task = try task.create(masterC, "master", 4 * 1024, null, 2);
+    inbox = try queue.create(16, @sizeOf(Event));
+    _ = try task.create(masterC, "master", 4 * 1024, null, 2);
     // priority 19 above lwip
-    _ = try task.create(readTempWorker, "read temp", 4 * 1024, master_task, 19);
-    _ = try task.create(acceptWorker, "socket accept", 4 * 1024, master_task, 2);
+    _ = try task.create(readTempWorker, "read temp", 4 * 1024, null, 19);
+    _ = try task.create(acceptWorker, "socket accept", 4 * 1024, null, 2);
 
-    try startHttpServer(master_task);
+    try startHttpServer();
 
     try idf.err.espCheckError(sys.esp_ota_mark_app_valid_cancel_rollback());
 
+    // log current active partition
     const partition = sys.esp_ota_get_running_partition();
     log.info(
         "Running partition: {s}, address: {x}, size: {x}",
         .{ std.mem.span(@as([*c]const u8, &partition.*.label)), partition.*.address, partition.*.size },
     );
-
-    // log.debug("heap free size 2: {} {}", .{ heap.freeSize(), heap.largestFreeBlock() });
 }
 
-fn readTempWorker(ptr: ?*anyopaque) callconv(.c) void {
-    const hnd: task.Handle = @ptrCast(@alignCast(ptr.?));
+fn readTempWorker(_: ?*anyopaque) callconv(.c) void {
     const ts: TempSensor = .init(temp_sensor_pin);
     var sh: SensorHealth = .{};
     while (true) {
-        readTemp(ts, hnd) catch |err| {
+        readTemp(ts) catch |err| {
             sh.fail();
             if (!sh.healthy()) {
                 log.err(
@@ -90,24 +151,15 @@ fn readTempWorker(ptr: ?*anyopaque) callconv(.c) void {
     }
 }
 
-fn readTemp(ts: TempSensor, hnd: task.Handle) !void {
+fn readTemp(ts: TempSensor) !void {
     try ts.convert();
     task.delayMs(1000);
-    const temp, _ = try ts.read();
-    try task.notify(hnd, temp, idf.sys.eSetValueWithOverwrite, temp_notification_index);
+    const reading, _ = try ts.read();
+    const event: Event = .{
+        .temperature = msg.TemperatureSensor{ .reading = reading },
+    };
+    if (!queue.send(inbox, &event, 0)) return error.QueueSend;
 }
-
-const temp_sensor_pin: idf.gpio.Num() = .@"10";
-const temp_notification_index = 0;
-const socket_notification_index = 1;
-const event_notification_index = 2;
-const NotificationEvent = enum(u32) {
-    config_update,
-    ota,
-};
-
-const clear_none = 0;
-const clear_all = 0xff_ff_ff_ff;
 
 fn masterC(_: ?*anyopaque) callconv(.c) void {
     master() catch |err| {
@@ -116,82 +168,61 @@ fn masterC(_: ?*anyopaque) callconv(.c) void {
 }
 
 fn master() !void {
-    // allocate readings in the largest heap free block
-    var heap = idf.heap.HeapCapsAllocator.init(.{ .@"32bit" = true });
-    const gpa = heap.allocator();
-    const count: usize = @min(
-        (heap.largestFreeBlock() - 32) / @sizeOf(msg.Thermostat),
-        std.math.maxInt(u16),
-    );
-    log.debug("allocating {} readings, {} bytes, {} largestFreeBlock", .{
-        count,
-        count * @sizeOf(msg.Thermostat),
-        heap.largestFreeBlock(),
-    });
-    const readings_buf = try gpa.alloc(msg.Thermostat, count);
-    var readings: Readings = .init(readings_buf);
-    var relay: Relay = .{ .config = config };
-
-    var net_buf: [128]u8 = undefined;
-    var led_on: u1 = 0;
     while (true) {
-        var val: u32 = 0;
-
-        if (task.notifyWait(event_notification_index, clear_none, clear_all, &val, 0)) {
-            const event: NotificationEvent = @fromBackingInt(val);
+        var event: Event = undefined;
+        if (queue.receive(inbox, &event, rtos.msToTicks(1000))) {
             switch (event) {
-                .ota => {
-                    log.info("ota notification restarting", .{});
+                .temperature => |current| {
+                    handleTemperatureReading(current) catch |err| {
+                        log.err("handling tmperature reading failed {s}", .{@errorName(err)});
+                    };
+                },
+                .state => |conn| {
+                    sendState(conn) catch |err| {
+                        log.err("send state failed {s}", .{@errorName(err)});
+                    };
+                },
+                .config => |conn| {
+                    updateConfig(conn) catch |err| {
+                        log.err("config update failed {s}", .{@errorName(err)});
+                    };
+                },
+                .restart => {
+                    log.warn("restart requested", .{});
                     sys.esp_restart();
                     return;
                 },
-                .config_update => {
-                    log.info("relay config update: {}", .{config});
-                    relay.config = config;
-                },
             }
-        }
-
-        if (task.notifyWait(temp_notification_index, clear_none, clear_all, &val, 0)) {
-            const current: msg.TemperatureSensor = .{ .reading = @intCast(val) };
-            const ts: u32 = timestamp();
-            if (session_id == 0) {
-                session_id = ts;
-            }
-            if (readings.last()) |last| {
-                if (@abs(last.current.celsius() - current.celsius()) > 10) continue;
-            }
-            const target, const heating, _ = relay.set(ts, current.reading);
-            idf.gpio.Level.set(relay_pin, heating) catch {};
-            const reading = msg.Thermostat{
-                .ts = ts,
-                .current = current,
-                .target = target,
-                .heating = heating,
-            };
-            readings.append(reading);
-
-            sendUpdate(&readings, &net_buf) catch |err| {
-                log.err("send update failed {}", .{err});
-                continue;
-            };
-
-            led_on ^= 1;
-            idf.gpio.Level.set(led_pin, led_on) catch {};
-        }
-
-        if (task.notifyWait(socket_notification_index, clear_none, clear_all, &val, rtos.msToTicks(500))) {
-            const socket: lwip.Socket = .{ .fd = @intCast(val) };
-            defer socket.close() catch {};
-            sendState(socket, &readings, &net_buf) catch |err| {
-                log.err("send state failed {s}", .{@errorName(err)});
-            };
         }
     }
 }
 
-fn sendState(socket: lwip.Socket, readings: *Readings, buf: []u8) !void {
-    var w = std.Io.Writer.fixed(buf);
+fn handleTemperatureReading(current: msg.TemperatureSensor) !void {
+    const ts: u32 = timestamp();
+    if (session_id == 0) {
+        session_id = ts;
+    }
+    if (readings.last()) |last| {
+        if (@abs(last.current.celsius() - current.celsius()) > 10) return;
+    }
+    const target, const heating, _ = relay.set(ts, current.reading);
+    try gpio.Level.set(relay_pin, heating);
+    const reading = msg.Thermostat{
+        .ts = ts,
+        .current = current,
+        .target = target,
+        .heating = heating,
+    };
+    readings.append(reading);
+    try sendUpdate();
+    led.toggle();
+}
+
+fn sendState(conn: lwip.Socket) !void {
+    var buf: [1460]u8 = undefined;
+    defer conn.close() catch {};
+
+    var w = std.Io.Writer.fixed(&buf);
     const header: msg.Header = .{
         .device_id = device_id,
         .message_type = message_type,
@@ -205,22 +236,23 @@ fn sendState(socket: lwip.Socket, readings: *Readings, buf: []u8) !void {
     while (iter.next()) |r| {
         if (w.unusedCapacityLen() < message_type.size()) {
             while (w.end > 0) {
-                const n = try socket.send(w.buffered(), 0);
+                const n = try conn.send(w.buffered(), 0);
                 _ = w.consume(n);
             }
         }
         try r.encode(&w);
     }
     while (w.end > 0) {
-        const n = try socket.send(w.buffered(), 0);
+        const n = try conn.send(w.buffered(), 0);
         _ = w.consume(n);
     }
 }
 
-fn sendUpdate(readings: *Readings, buf: []u8) !void {
+fn sendUpdate() !void {
+    var buf: [msg.Header.bytes + msg.Thermostat.bytes * 16]u8 = undefined;
     // number of readings which fit into buf
     const count: u16 = @min(
-        (buf.len - msg.Header.size) / message_type.size(),
+        (buf.len - msg.Header.bytes) / message_type.size(),
         readings.count(),
         std.math.maxInt(u16),
     );
@@ -230,7 +262,7 @@ fn sendUpdate(readings: *Readings, buf: []u8) !void {
         .session_id = session_id,
         .messages_count = count,
     };
-    var w = std.Io.Writer.fixed(buf);
+    var w = std.Io.Writer.fixed(&buf);
     try header.encode(&w);
 
     var iter = readings.iterator();
@@ -243,7 +275,7 @@ fn sendUpdate(readings: *Readings, buf: []u8) !void {
         try r.encode(&w);
     }
 
-    _ = try bcast.socket.sendTo(w.buffered(), 0, @ptrCast(&bcast.addr), @sizeOf(lwip.SockAddrIn));
+    try broadcast.send(w.buffered());
 }
 
 pub fn deviceID() u48 {
@@ -260,14 +292,13 @@ fn timestamp() u32 {
     return sec;
 }
 
-fn acceptWorker(ptr: ?*anyopaque) callconv(.c) void {
-    const hnd: task.Handle = @ptrCast(@alignCast(ptr.?));
-    accept(hnd) catch |err| {
+fn acceptWorker(_: ?*anyopaque) callconv(.c) void {
+    accept() catch |err| {
         log.err("accept task failed {s}", .{@errorName(err)});
     };
 }
 
-fn accept(hnd: task.Handle) !void {
+fn accept() !void {
     var state_addr: lwip.SockAddrIn = undefined;
     state_addr.sin_family = sys.AF_INET;
     state_addr.sin_port = lwip.htons(4243);
@@ -302,61 +333,49 @@ fn accept(hnd: task.Handle) !void {
             if (p.revents & @as(c_short, sys.POLLIN) > 0) {
                 if (p.fd == state_socket.fd) {
                     const conn = try state_socket.accept(null, null);
-                    task.notify(
-                        hnd,
-                        @intCast(conn.fd),
-                        sys.eSetValueWithoutOverwrite,
-                        socket_notification_index,
-                    ) catch |err| {
+                    const event: Event = .{ .state = conn };
+                    if (!queue.send(inbox, &event, 0)) {
+                        log.err("state socket master inbox send failed", .{});
                         try conn.close();
-                        log.err("notify {s}", .{@errorName(err)});
-                    };
+                    }
                 } else if (p.fd == config_socket.fd) {
                     const conn = try config_socket.accept(null, null);
-
-                    // write current config
-                    var buf: [4]u8 = undefined;
-                    std.mem.writeInt(u32, &buf, @bitCast(config), .little);
-                    var n: usize = 0;
-                    while (n < 4) {
-                        n += try conn.write(buf[n..]);
+                    const event: Event = .{ .config = conn };
+                    if (!queue.send(inbox, &event, 0)) {
+                        log.err("config socket master inbox send failed", .{});
+                        try conn.close();
                     }
-
-                    // read new
-                    n = 0;
-                    while (n < 4) {
-                        const m = try conn.read(buf[n..]);
-                        if (m == 0) break;
-                        n += m;
-                    }
-                    if (n == 4) {
-                        const config_update: msg.ThermostatConfig = @bitCast(buf);
-                        if (config_update.valid()) {
-                            config = config_update;
-                            log.info("received new config: {}", .{config});
-                            try task.notify(
-                                hnd,
-                                @backingInt(NotificationEvent.config_update),
-                                idf.sys.eSetValueWithOverwrite,
-                                event_notification_index,
-                            );
-                        }
-                    }
-                    try conn.close();
                 }
             } else if (p.revents & @as(c_short, sys.POLLERR | sys.POLLHUP | sys.POLLNVAL) > 0) {
                 log.err("poll socket error fd: {}, revents: {b}", .{ p.fd, p.revents });
             }
         }
     }
+}
 
-    // while (true) {
-    //     const conn = try state_socket.accept(null, null);
-    //     task.notify(hnd, @intCast(conn.fd), sys.eSetValueWithoutOverwrite, socket_notification_index) catch |err| {
-    //         try conn.close();
-    //         log.err("accept {s}", .{@errorName(err)});
-    //     };
-    // }
+fn updateConfig(conn: lwip.Socket) !void {
+    defer conn.close() catch {};
+    // write current config
+    var buf: [4]u8 = undefined;
+    std.mem.writeInt(u32, &buf, @bitCast(relay.config), .little);
+    var n: usize = 0;
+    while (n < 4) {
+        n += try conn.write(buf[n..]);
+    }
+
+    // read new
+    n = 0;
+    while (n < 4) {
+        const m = try conn.read(buf[n..]);
+        if (m == 0) break;
+        n += m;
+    }
+    if (n == 4) {
+        const config_update: msg.ThermostatConfig = @bitCast(buf);
+        if (config_update.valid()) {
+            relay.config = config_update;
+        }
+    }
 }
 
 pub const panic = idf.esp_panic.panic;
@@ -368,10 +387,8 @@ pub const std_options: std.Options = .{
     .logFn = @import("log.zig").logFn,
 };
 
-fn startHttpServer(hnd: task.Handle) !void {
+fn startHttpServer() !void {
     var http_config = sys.zig_httpd_default_config();
-    http_config.global_user_ctx = hnd;
-
     const server = try idf.http.Server.start(&http_config);
 
     const root_uri = sys.httpd_uri_t{
@@ -418,8 +435,6 @@ export fn handleUpdateC(req: [*c]sys.httpd_req_t) callconv(.c) sys.esp_err_t {
 
 fn handleUpdate(req: [*c]sys.httpd_req_t) !void {
     const len = idf.http.Server.Request.getUrlQueryLen(req);
-    const ctx = sys.httpd_get_global_user_ctx(req.*.handle);
-    const hnd: task.Handle = @ptrCast(@alignCast(ctx));
     if (len > 0) {
         var buf: [128]u8 = undefined;
         try idf.http.Server.Request.getUrlQueryStr(req, @ptrCast(&buf), len + 1); // zero terminated
@@ -434,12 +449,10 @@ fn handleUpdate(req: [*c]sys.httpd_req_t) !void {
             log.info("ota update ok", .{});
             try idf.http.Server.Response.sendStr(req, @ptrCast(&buf));
 
-            try task.notify(
-                hnd,
-                @backingInt(NotificationEvent.ota),
-                idf.sys.eSetValueWithOverwrite,
-                event_notification_index,
-            );
+            const event: Event = .{ .restart = {} };
+            if (!queue.send(inbox, &event, 0)) {
+                log.err("master inbox send failed", .{});
+            }
         }
     }
 }

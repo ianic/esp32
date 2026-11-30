@@ -65,7 +65,6 @@ pub fn initNvs(self: *Self) !void {
         sys.portMAX_DELAY, // ticks to wait
     );
 
-    sys.sntp_set_time_sync_notification_cb(sntpCallback);
     sys.sntp_setoperatingmode(sys.SNTP_OPMODE_POLL);
     sys.sntp_setservername(0, "pool.ntp.org");
     sys.sntp_set_time_sync_notification_cb(sntpCallback);
