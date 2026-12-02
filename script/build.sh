@@ -58,7 +58,7 @@ if [ "$rebuild" = true ]; then
 fi
 
 idf.py app -DZIG_PROJECT=$project -DZIG_BUILD_TYPE=ReleaseSmall
-# idf.py size
+idf.py size
 # idf.py size-components
 
 if [ "$no_deploy" = false ]; then

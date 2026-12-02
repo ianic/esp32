@@ -114,7 +114,6 @@ fn main() !void {
     _ = try task.create(readTempWorker, "read temp", 4 * 1024, null, 19);
     _ = try task.create(acceptWorker, "socket accept", 6 * 1024, null, 2);
 
-    //try startHttpServer();
     try idf.err.espCheckError(sys.esp_ota_mark_app_valid_cancel_rollback());
 
     // log current active partition
@@ -371,10 +370,6 @@ fn handleOta(conn: lwip.Socket) !void {
         return error.OtaBeginFailed;
     }
     errdefer _ = sys.esp_ota_abort(ota_handle);
-    log.info(
-        "ota partition: {s} size: {d} ",
-        .{ std.mem.span(@as([*c]const u8, &partition.*.label)), partition.*.size },
-    );
 
     var total: usize = 0;
     var buf: [4096]u8 = undefined;
@@ -399,14 +394,19 @@ fn handleOta(conn: lwip.Socket) !void {
     if (sys.esp_ota_end(ota_handle) != sys.ESP_OK) {
         return error.OtaValidationFailed;
     }
-    log.info("ota firmware size: {}", .{total});
     if (sys.esp_ota_set_boot_partition(partition) != sys.ESP_OK) {
         return error.SetBootPartitionFailed;
     }
+    log.info("ota firmware size: {} loaded into partition: {s} of size: {}", .{
+        total,
+        std.mem.span(@as([*c]const u8, &partition.*.label)),
+        partition.*.size,
+    });
 }
 
 fn updateConfig(conn: lwip.Socket) !void {
     defer conn.close() catch {};
+
     // write current config
     var buf: [4]u8 = undefined;
     std.mem.writeInt(u32, &buf, @bitCast(relay.config), .little);
@@ -415,7 +415,7 @@ fn updateConfig(conn: lwip.Socket) !void {
         n += try conn.write(buf[n..]);
     }
 
-    // read new
+    // read 4 bytes of the new config
     n = 0;
     while (n < 4) {
         const m = try conn.read(buf[n..]);
@@ -438,99 +438,3 @@ pub const std_options: std.Options = .{
     },
     .logFn = @import("log.zig").logFn,
 };
-
-fn startHttpServer() !void {
-    var http_config = sys.zig_httpd_default_config();
-    const server = try idf.http.Server.start(&http_config);
-
-    const root_uri = sys.httpd_uri_t{
-        .uri = "/",
-        .method = sys.HTTP_GET,
-        .handler = &handleRoot,
-        .user_ctx = null,
-    };
-    try idf.http.Server.registerUri(server, &root_uri);
-
-    const api_uri = sys.httpd_uri_t{
-        .uri = "/update",
-        .method = sys.HTTP_GET,
-        .handler = &handleUpdateC,
-        .user_ctx = null,
-    };
-    try idf.http.Server.registerUri(server, &api_uri);
-
-    // log.info("HTTP server started on port 80", .{});
-}
-
-const index_html =
-    \\<!DOCTYPE html><html><body>
-    \\<h1>Hello from Zig on ESP32!</h1>
-    \\<p>This page is served by the Zig HTTP server wrapper.</p>
-    \\</body></html>
-;
-
-export fn handleRoot(req: [*c]sys.httpd_req_t) callconv(.c) sys.esp_err_t {
-    idf.http.Server.Response.sendStr(req, index_html) catch |err| {
-        log.err("sendStr: {s}", .{@errorName(err)});
-        return sys.ESP_FAIL;
-    };
-    return sys.ESP_OK;
-}
-
-export fn handleUpdateC(req: [*c]sys.httpd_req_t) callconv(.c) sys.esp_err_t {
-    handleUpdate(req) catch |err| {
-        log.err("handleUpdate: {s}", .{@errorName(err)});
-        return sys.ESP_FAIL;
-    };
-    return sys.ESP_OK;
-}
-
-fn handleUpdate(req: [*c]sys.httpd_req_t) !void {
-    const len = idf.http.Server.Request.getUrlQueryLen(req);
-    if (len > 0) {
-        var buf: [128]u8 = undefined;
-        try idf.http.Server.Request.getUrlQueryStr(req, @ptrCast(&buf), len + 1); // zero terminated
-        const query_str = buf[0..len]; // zig string
-        if (getKey(query_str, "url")) |val| {
-            @memmove(buf[0..val.len], val);
-            buf[val.len] = 0;
-            const url = buf[0..val.len]; // Zig string, buf is zero terminated
-
-            log.info("ota update starting with url: '{s}'", .{url});
-            try otaUpdate(@ptrCast(url.ptr));
-            log.info("ota update ok", .{});
-            try idf.http.Server.Response.sendStr(req, @ptrCast(&buf));
-
-            const event: Event = .{ .restart = {} };
-            if (!queue.send(inbox, &event, 0)) {
-                log.err("master inbox send failed", .{});
-            }
-        }
-    }
-}
-
-fn getKey(query_str: []const u8, key: []const u8) ?[]const u8 {
-    var iter = std.mem.splitScalar(u8, query_str, '&');
-    while (iter.next()) |pair| {
-        if (std.mem.indexOfScalar(u8, pair, '=')) |eq_pos| {
-            if (std.mem.eql(u8, pair[0..eq_pos], key)) {
-                return pair[eq_pos + 1 ..];
-            }
-        }
-    }
-    return null;
-}
-
-fn otaUpdate(url: [*c]const u8) !void {
-    const http_config: sys.esp_http_client_config_t = .{
-        .url = url,
-    };
-    const ota_config: sys.esp_https_ota_config_t = .{
-        .http_config = &http_config,
-    };
-    try idf.err.espCheckError(sys.esp_https_ota(@ptrCast(&ota_config)));
-}
-
-test {
-    try std.testing.expect(true);
-}
