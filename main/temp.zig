@@ -66,6 +66,7 @@ var led: struct {
         try gpio.Level.set(self.pin, self.level);
     }
 } = undefined;
+const sensor: TempSensor = .init(pins.sensor);
 var readings: Readings = undefined;
 var relay: Relay = .{ .config = .default };
 var inbox: queue.Handle = undefined;
@@ -80,6 +81,7 @@ const Event = union(enum) {
 export fn app_main() callconv(.c) void {
     main() catch |err| {
         log.err("main failed {s}", .{@errorName(err)});
+        @panic(@errorName(err));
     };
 }
 
@@ -113,6 +115,7 @@ fn main() !void {
     }
     { // start tasks
         inbox = try queue.create(16, @sizeOf(Event));
+        try healthCheck();
         _ = try task.create(masterC, "master", 4 * 1024, null, 2);
         _ = try task.create(readTempC, "read temp", 4 * 1024, null, 19); // priority 19 above lwip (18 by default, tcp thread)
         _ = try task.create(acceptC, "socket accept", 6 * 1024, null, 2);
@@ -123,10 +126,9 @@ fn main() !void {
 }
 
 fn readTempC(_: ?*anyopaque) callconv(.c) void {
-    const ts: TempSensor = .init(pins.sensor);
     var sh: SensorHealth = .{};
     while (true) {
-        readTemp(ts) catch |err| {
+        readTemp() catch |err| {
             sh.fail();
             if (!sh.healthy()) {
                 log.err(
@@ -147,10 +149,19 @@ fn readTempC(_: ?*anyopaque) callconv(.c) void {
     }
 }
 
-fn readTemp(ts: TempSensor) !void {
-    try ts.convert();
+// wait for first successful reading
+fn healthCheck() !void {
+    for (0..10) |_| {
+        readTemp() catch continue;
+        return;
+    }
+    return error.HealthCheckFailed;
+}
+
+fn readTemp() !void {
+    try sensor.convert();
     task.delayMs(1000);
-    const val, _ = try ts.read();
+    const val, _ = try sensor.read();
     try sendToInbox(&.{ .temp = .init(timestamp(), val) });
 }
 
