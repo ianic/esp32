@@ -7,30 +7,30 @@ const log = std.log.scoped(.msg);
 
 pub const RingBuffer = @import("ring_buffer.zig").RingBuffer;
 
-pub const TemperatureSensor = struct {
+pub const SensorReading = struct {
     // Upper 5 bits are sign, -1 if all 5 are set.
     // Lower 11 bits are value in 1/16 of Celsius degree.
-    reading: u16,
+    val: u16,
 
     const sign_mask: u16 = 0xf800;
 
-    pub fn celsius(self: TemperatureSensor) f64 {
+    pub fn celsius(self: SensorReading) f64 {
         return @as(f64, @floatFromInt(self.value())) / 16;
     }
 
-    pub fn value(self: TemperatureSensor) i16 {
-        const neg = self.reading & sign_mask == sign_mask;
+    pub fn value(self: SensorReading) i16 {
+        const neg = self.val & sign_mask == sign_mask;
         const sign: i16 = if (neg) -1 else 1;
-        return @as(i16, @intCast(self.reading & ~sign_mask)) * sign;
+        return @as(i16, @intCast(self.val & ~sign_mask)) * sign;
     }
 
-    pub fn equal(a: TemperatureSensor, b: TemperatureSensor) bool {
+    pub fn equal(a: SensorReading, b: SensorReading) bool {
         return @abs(a.value() - b.value()) <= 1;
     }
 
     test "negative" {
         const n1 = 0b11111_11100100000;
-        try testing.expectEqual(-0b11100100000 / 16, (TemperatureSensor{ .reading = n1 }).celsius());
+        try testing.expectEqual(-0b11100100000 / 16, (SensorReading{ .val = n1 }).celsius());
     }
 
     test equal {
@@ -55,8 +55,8 @@ pub const TemperatureSensor = struct {
             .{ .a = 0, .b = 1 | sign_mask, .eql = true },
         };
         for (cases) |c| {
-            const a: TemperatureSensor = .{ .reading = c.a };
-            const b: TemperatureSensor = .{ .reading = c.b };
+            const a: SensorReading = .{ .val = c.a };
+            const b: SensorReading = .{ .val = c.b };
             try testing.expect(a.equal(b) == c.eql);
         }
     }
@@ -64,33 +64,33 @@ pub const TemperatureSensor = struct {
 
 pub const Temperature = struct {
     ts: u32,
-    temp: TemperatureSensor,
+    reading: SensorReading,
 
     pub const bytes = 6;
-    pub const empty: Temperature = .{ .ts = 0, .temp = .{ .reading = std.math.maxInt(u16) } };
+    pub const empty: Temperature = .{ .ts = 0, .reading = .{ .val = std.math.maxInt(u16) } };
     const sign_mask: u16 = 0xf800;
 
     pub fn init(ts: u32, temp: u16) Temperature {
-        return .{ .ts = ts, .temp = .{ .reading = temp } };
+        return .{ .ts = ts, .reading = .{ .val = temp } };
     }
 
     pub fn parse(r: *Io.Reader) !Temperature {
         const ts = try r.takeInt(u32, .little);
-        const temp = try r.takeInt(u16, .little);
-        return .{ .ts = ts, .temp = .{ .reading = temp } };
+        const reading_val = try r.takeInt(u16, .little);
+        return .{ .ts = ts, .reading = .{ .val = reading_val } };
     }
 
     pub fn encode(self: Temperature, w: *Io.Writer) !void {
         try w.writeInt(u32, self.ts, .little);
-        try w.writeInt(u16, self.temp.reading, .little);
+        try w.writeInt(u16, self.reading.val, .little);
     }
 
     pub fn celsius(self: Temperature) f64 {
-        return self.temp.celsius();
+        return self.reading.celsius();
     }
 
     pub fn value(self: Temperature) i16 {
-        return self.temp.value();
+        return self.reading.value();
     }
 
     pub fn equal(a: Temperature, b: Temperature) bool {
@@ -104,7 +104,7 @@ pub const Temperature = struct {
 
 pub const Thermostat = struct {
     ts: u32,
-    current: TemperatureSensor,
+    current: SensorReading,
     target: u8,
     heating: u1,
 
@@ -116,7 +116,7 @@ pub const Thermostat = struct {
         const flags = try r.takeByte();
         return .{
             .ts = ts,
-            .current = .{ .reading = current },
+            .current = .{ .val = current },
             .target = target,
             .heating = @intCast(flags & 0b1),
         };
@@ -124,7 +124,7 @@ pub const Thermostat = struct {
 
     pub fn encode(self: Thermostat, w: *Io.Writer) !void {
         try w.writeInt(u32, self.ts, .little);
-        try w.writeInt(u16, self.current.reading, .little);
+        try w.writeInt(u16, self.current.val, .little);
         try w.writeByte(self.target);
         const flags: u8 = self.heating;
         try w.writeByte(flags);
@@ -143,7 +143,7 @@ pub const Thermostat = struct {
 
         const t: Thermostat = .{
             .ts = 0xaabbccdd,
-            .current = .{ .reading = 22 * 8 },
+            .current = .{ .val = 22 * 8 },
             .target = 23 * 2,
             .heating = 1,
         };
@@ -352,7 +352,7 @@ test iterate {
         const w = &fw.interface;
 
         for (0..10) |_| {
-            const rec: Temperature = .{ .ts = ts, .temp = .{ .reading = 0 } };
+            const rec: Temperature = .{ .ts = ts, .reading = .{ .val = 0 } };
             try rec.encode(w);
             ts += 1;
         }
@@ -449,7 +449,7 @@ pub const ThermostatConfig = packed struct {
 
 test {
     _ = Temperature;
-    _ = TemperatureSensor;
+    _ = SensorReading;
     _ = Header;
     _ = Thermostat;
     _ = ThermostatConfig;
