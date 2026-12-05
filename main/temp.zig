@@ -408,9 +408,11 @@ fn updateConfig(conn: lwip.Socket) !void {
 
 pub const panic = idf.esp_panic.panic;
 pub const std_options: std.Options = .{
-    .log_level = switch (@import("builtin").mode) {
-        .debug => .debug,
-        else => .info,
+    .log_level = switch (sys.CONFIG_LOG_DEFAULT_LEVEL) {
+        0, 1 => .err,
+        2 => .warn,
+        3 => .info,
+        else => .debug,
     },
     .logFn = @import("log.zig").logFn,
 };

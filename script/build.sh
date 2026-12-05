@@ -38,27 +38,26 @@ shift $((OPTIND - 1))
 echo Building: $project
 
 unset IDF_PYTHON_ENV_PATH
-. esp-idf/export.sh
+. esp-idf/export.sh >/dev/null
 
 export KCONFIG_REPORT_VERBOSITY=quiet
 
 if [ "$rebuild" = true ]; then
     rm -rf build
     idf.py fullclean
-    rm sdkconfig
-    idf.py set-target esp32c3
-    
-    idf.py build -DZIG_PROJECT=$project -DZIG_BUILD_TYPE=ReleaseSmall
-    idf.py size
-    idf.py size-components
+    rm -f sdkconfig
+    idf.py -DZIG_PROJECT=$project -DZIG_BUILD_TYPE=ReleaseSmall set-target esp32c3
+    idf.py -DZIG_PROJECT=$project -DZIG_BUILD_TYPE=ReleaseSmall build
+    # idf.py size
+    # idf.py size-components
     if [ "$no_deploy" = false ]; then
         idf.py -p $port flash monitor
     fi
     exit 0
 fi
 
-idf.py app -DZIG_PROJECT=$project -DZIG_BUILD_TYPE=ReleaseSmall
-idf.py size
+idf.py -DZIG_PROJECT=$project -DZIG_BUILD_TYPE=ReleaseSmall app
+# idf.py size
 # idf.py size-components
 
 if [ "$no_deploy" = false ]; then
@@ -67,8 +66,6 @@ if [ "$no_deploy" = false ]; then
     # flash resets ota config
     idf.py -p $port app-flash monitor
 fi
-# idf.py -p $port monitor
-
 
 exit 0
 
